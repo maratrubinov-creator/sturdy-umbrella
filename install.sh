@@ -271,20 +271,23 @@ def panel_settings(s):
     }
 
 
-def bootstrap_db(s, first):
+def bootstrap_db(s, first, db_path=None):
     # Служба остановлена. Миграции и начальную схему создаёт официальный бинарник.
-    with sqlite3.connect(DB) as db:
+    with sqlite3.connect(DB if db_path is None else db_path) as db:
         for key, value in panel_settings(s).items():
             changed = db.execute("UPDATE settings SET value=? WHERE key=?", (value,key)).rowcount
             if not changed:
                 db.execute("INSERT INTO settings(key,value) VALUES (?,?)", (key,value))
         if first:
             import bcrypt
-            rows = db.execute("SELECT id FROM users").fetchall()
-            if len(rows) != 1:
-                fail("После первичной миграции ожидался один администратор.")
-            hashed = bcrypt.hashpw(s["password"].encode(), bcrypt.gensalt(rounds=12)).decode()
-            db.execute("UPDATE users SET username=?,password=? WHERE id=?", (s["login"],hashed,rows[0][0]))
+            # В 3X-UI v3.12.0 migrate создаёт таблицу users. Первый пользователь
+            # штатно появляется лишь при запуске службы (EnsureFirstUser).
+            users = db.execute("SELECT username FROM users").fetchall()
+            if not users:
+                hashed = bcrypt.hashpw(s["password"].encode(), bcrypt.gensalt(rounds=12)).decode()
+                db.execute("INSERT INTO users(username,password) VALUES (?,?)", (s["login"], hashed))
+            elif (s["login"],) not in users:
+                fail(f"База содержит другие учётные записи ({len(users)}). Проверьте соответствие базы и state.json.")
 
 
 def desired(s, kind):
@@ -749,7 +752,27 @@ def selftest():
                             assert json.loads(profile)["DomainStrategy"]=="IPOnDemand"
                         assert not re.search(r"@[A-Z_]+@",text)
                         count+=1
-    print(f"Синтаксис Bash и вложенного Python: OK. Проверено вариантов конфигурации: {count}.")
+    print(f"Синтаксис Bash и вложенного Python: OK. Проверено вариантов конфигурации: {count}.",flush=True)
+    if (PANEL/"x-ui").is_file() and os.access(ROOT/"release-ok", os.R_OK):
+        # На подготовленном VPS проверяем именно установленный бинарник. База,
+        # рабочий каталог и файлы этого прогона живут во временном каталоге.
+        import tempfile
+        import bcrypt
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work)/"x-ui.db"
+            env = {**os.environ, "XUI_DB_TYPE":"sqlite", "XUI_DB_FOLDER":work, "XUI_DB_DSN":""}
+            subprocess.run([str(PANEL/"x-ui"),"migrate"],cwd=work,env=env,check=True,
+                           stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=60)
+            if not path.is_file():
+                fail("Проверочная миграция не создала временную базу.")
+            s.update(login="check-"+secrets.token_hex(8), password=secrets.token_urlsafe(24))
+            bootstrap_db(s,True,path)
+            bootstrap_db(s,True,path)
+            with sqlite3.connect(path) as db:
+                users = db.execute("SELECT username,password FROM users").fetchall()
+            if len(users)!=1 or users[0][0]!=s["login"] or not bcrypt.checkpw(s["password"].encode(),users[0][1].encode()):
+                fail("Проверка создания администратора не прошла.")
+            print("Миграция установленной 3X-UI и создание администратора во временной базе: OK.")
 
 # Архив переносим между машинами одной версии. В нём нет внешних путей.
 # Для SQLite используем online-backup API: это включает подтверждённые записи WAL.
