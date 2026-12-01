@@ -23,6 +23,7 @@ APP=/usr/local/x-ui
 MGR=/usr/local/bin/xui-mgr
 NG=/etc/nginx/nginx.conf
 LE=/etc/letsencrypt/xui-mgr
+WEBROOT=/var/www/acme
 HOOK=/etc/letsencrypt/renewal-hooks/deploy/65-xui-mgr
 TUNE=/etc/sysctl.d/99-xui-network-tuning.conf
 MOD=/etc/modules-load.d/xui-mgr-bbr.conf
@@ -873,8 +874,8 @@ def dispatch():
         s.update(ws=ws=="1",xhttp=xhttp=="1",split=split=="1",email=email,nat=ips)
         if (s["ws"] or s["xhttp"]) and not s["cdn"]:
             fail("Для WS/XHTTP укажите имя CDN.")
-        if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+",email) or email.startswith("-"):
-            fail("Нужен адрес почты для Let's Encrypt.")
+        if email and (not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+",email) or email.startswith("-")):
+            fail("Для Let's Encrypt укажите корректный email или оставьте поле пустым.")
         check_dns(s,ips); atomic(Path(dest),dump(s)); return
     if op=="nginx":
         inp,out,bootstrap,modern,ipv6=args
@@ -1155,7 +1156,7 @@ UNIT
     systemctl daemon-reload
 }
 cover() {
-    install -d -m 755 /var/www/html "$SITE" /var/www/acme
+    install -d -m 755 /var/www/html "$SITE" "$WEBROOT"
     cat > "$SITE/index.html" <<'HTML'
 <!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Полевой журнал · Северная тропа</title><style>
@@ -1208,7 +1209,17 @@ prepare_host() {
         download_panel
         cover
         units
-        if [[ $(readlink -f "$MGR") != "$SELF" ]]; then install -m 755 "$SELF" "$MGR"; fi
+    fi
+    # При повторном запуске пакеты уже подготовлены, но копия для xm может быть старой.
+    if ! cmp -s -- "$SELF" "$MGR"; then
+        local next
+        next=$(mktemp "$(dirname "$MGR")/.xui-mgr.XXXXXXXX")
+        if ! install -m 755 -- "$SELF" "$next" || ! mv -fT -- "$next" "$MGR"; then
+            rm -f -- "$next"
+            die 'Не удалось сохранить обновлённый xui-mgr.'
+        fi
+    fi
+    if [[ ! -f $S/prepared ]]; then
         ln -sfn "$MGR" /usr/local/bin/xm
         touch "$S/prepared"
     fi
@@ -1235,7 +1246,7 @@ read_form() {
             if [[ -n $reality ]]; then peer=''; fi
             reality=''; peer=$(ask 'Внешний SNI REALITY с TLS 1.3/h2' "${peer:-www.microsoft.com}")
         fi
-        mail=$(ask "Email для Let's Encrypt" "$mail")
+        mail=$(ask "Email для Let's Encrypt (необязательно)" "$mail")
         nat=$(ask 'Дополнительные публичные IP при NAT, через пробел (на обычном VPS Enter)' "$nat")
     fi
     if [[ $mode != domains ]]; then
@@ -1251,28 +1262,78 @@ read_form() {
     else cdn=''; fi
     py form "$file" "$panel" "$reality" "$peer" "$cdn" "$ws" "$xhttp" "$split" "$mail" "$nat"
 }
+probe_webroot() {
+    # DNS, Host и выбор сокета задаёт вызывающая сторона. Проверяем и код,
+    # и тело, чтобы чужой виртуальный хост с ответом 200 не прошёл проверку.
+    local url=$1 status code ip rc
+    shift
+    if status=$(curl -q --noproxy '*' -sS --connect-timeout 2 --max-time 5 \
+            --max-filesize 65536 -o "$TMP/acme.body" -w '%{http_code} %{remote_ip}' \
+            "$@" "$url" 2>"$TMP/acme.curl-error"); then
+        code=${status%% *}; ip=${status#* }
+        printf 'HTTP %s, IP %s' "$code" "${ip:-?}"
+        [[ $code == 200 ]] || return 1
+        if ! cmp -s -- "$CHALLENGE" "$TMP/acme.body"; then
+            printf ' (получен другой файл)'
+            return 1
+        fi
+    else
+        rc=$?
+        printf 'curl %s (%s)' "$rc" "$(cat "$TMP/acme.curl-error")"
+        return 1
+    fi
+}
+check_webroot() {
+    local domain=$1 url detail deadline
+    url="http://$domain/.well-known/acme-challenge/${CHALLENGE##*/}"
+    # Reload асинхронный. Старый worker ещё может отвечать с прежним webroot.
+    # Каждый запрос — новое соединение, с настоящим Host, прямо в местный Nginx.
+    deadline=$((SECONDS + 12))
+    until detail=$(probe_webroot "$url" --resolve "$domain:80:127.0.0.1"); do
+        if (( SECONDS >= deadline )); then
+            say "Локальный Nginx, $domain через 127.0.0.1:80 — $detail." >&2
+            namei -l "$CHALLENGE" >&2 || true
+            ss -ltnp 'sport = :80' >&2 || true
+            die 'Nginx не отдал проверочный файл. Проверьте владельца сокета, права прохода www-data и журнал nginx.'
+        fi
+        sleep .4
+    done
+    say "Локальный webroot $domain — $detail, файл совпал."
+    # Обращение с VPS к его публичному имени может идти через NAT/CDN.
+    # Итоговую доступность извне проверяет сам центр сертификации.
+    if detail=$(probe_webroot "$url" --location --max-redirs 3 --proto-redir '=http,https'); then
+        say "Публичное имя $domain с этого VPS — $detail, файл совпал."
+    else
+        say "Публичное имя $domain с этого VPS — $detail. Результат внешней проверки покажет Certbot." >&2
+    fi
+}
 certificate() {
-    local file=$1 cn d token url expected
+    local file=$1 cn d mail version
     local -a dns args=()
     mapfile -t dns < <(jq -r '[.panel,.reality,.cdn]|unique[]|select(length>0)' "$file")
     cn=$(python3 -c 'import sys,hashlib;print("origin-"+hashlib.sha256(" ".join(sys.argv[1:]).encode()).hexdigest()[:20])' "${dns[@]}")
     if [[ -f $LE/live/$cn/fullchain.pem ]] && openssl x509 -in "$LE/live/$cn/fullchain.pem" -checkend 604800 -noout; then
         return
     fi
-    install -d -m 755 /var/www/acme/.well-known /var/www/acme/.well-known/acme-challenge
-    token=$(openssl rand -hex 12); expected=$(openssl rand -hex 16)
-    CHALLENGE="/var/www/acme/.well-known/acme-challenge/xui-$token"
-    printf '%s' "$expected" > "$CHALLENGE"; chmod 644 "$CHALLENGE"
+    install -d -m 755 "$WEBROOT" "$WEBROOT/.well-known" "$WEBROOT/.well-known/acme-challenge"
+    CHALLENGE=$(mktemp "$WEBROOT/.well-known/acme-challenge/xui-XXXXXXXXXXXX")
+    openssl rand -hex 16 >"$CHALLENGE"
+    chmod 644 "$CHALLENGE"
     for d in "${dns[@]}"; do
-        url="http://$d/.well-known/acme-challenge/xui-$token"
-        [[ $(curl -q --noproxy '*' -fsSL --max-time 12 --max-redirs 3 "$url") == "$expected" ]] ||
-          die "Проверка webroot не прошла у $d. Проверьте DNS, firewall хостера и доступность TCP/80."
+        check_webroot "$d"
         args+=(-d "$d")
     done
     rm -f "$CHALLENGE"; CHALLENGE=''
-    certbot certonly --non-interactive --agree-tos --webroot -w /var/www/acme \
+    mail=$(jq -r '.email // ""' "$file")
+    if [[ -n $mail ]]; then
+        args+=(--email "$mail")
+    else
+        version=$(certbot --version)
+        if dpkg --compare-versions "${version##* }" lt 3.3.0; then args+=(--register-unsafely-without-email); fi
+    fi
+    certbot certonly --non-interactive --agree-tos --webroot -w "$WEBROOT" \
         --config-dir "$LE" --work-dir /var/lib/xui-mgr-certbot --logs-dir /var/log/xui-mgr-certbot \
-        --email "$(jq -r .email "$file")" --cert-name "$cn" --keep-until-expiring "${args[@]}"
+        --cert-name "$cn" --keep-until-expiring "${args[@]}"
 }
 renew_cert() {
     local -a extra=()
